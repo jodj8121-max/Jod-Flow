@@ -1,0 +1,39 @@
+{
+  "rev": 9,
+  "notes": "JOD-FLOW original: dedicated signed update channel",
+  "at": "2026-12-14T04:00:08.686Z",
+  "files": {
+    "server.js": {
+      "sha256": "2142b682108c16651114247df086dd70a657278e73bebef0ff4ba8d652cd3c82",
+      "bytes": 130980
+    },
+    "worker.js": {
+      "sha256": "46a535968a394a906243a6777b705cca1d0c896bc6f07b1ae5fa7aa010c2a9b9",
+      "bytes": 192541
+    },
+    "skill.js": {
+      "sha256": "8d331ac03b4190cf191886366a9e570e4876272622a698e38d5dbb36e18ac194",
+      "bytes": 150067
+    },
+    "hero.js": {
+      "sha256": "fe2eaf7b08bdd10f38e8394c54ceb0165f7e3b38b61a5bf00696bb93608c5446",
+      "bytes": 12463
+    },
+    "cdp-port.js": {
+      "sha256": "f867ae7e00b9db71a566f80887c867fb18adec9bb01102f5e8dc89ba41b0e235",
+      "bytes": 2159
+    },
+    "ui.html": {
+      "sha256": "fa5f6c102dad5fe96eb7ba4a0aeb51054c364665185bb569f74f59a79bfa74b4",
+      "bytes": 123129
+    },
+    "selectors.json": {
+      "sha256": "b0bb09035678324a35559c571f26a7225701aa7498794b59f102a50918be8d0a",
+      "bytes": 6305
+    },
+    "gemini-api.js": {
+      "sha256": "42c3c41b6e212da0c5d808a103594ec1475ccd5fdba2023c54a85aac60fa73c8",
+      "bytes": 6108
+    }
+  }
+}
