@@ -2,7 +2,7 @@
 const { chromium } = require('playwright-core');
 const { spawn } = require('child_process');
 const fs = require('fs'), path = require('path'), os = require('os'), crypto = require('crypto');
-const { copyWithRetry, downloadsDir, findAutomationBrowser, ownedChromeProcess, reserveNextAiDownload, samePath, terminateProcessTree } = require('./platform.js');
+const { copyWithRetry, downloadsDir, findAutomationBrowser, ownedChromeProcess, samePath, terminateProcessTree } = require('./platform.js');
 
 const sel = JSON.parse(fs.readFileSync(path.join(__dirname, 'selectors.json'), 'utf8'));
 // Do not append `>> visible=true` to a comma-separated selector list.  Playwright
@@ -494,20 +494,29 @@ async function cmdNewProject() {
   }
 
   // 2) ກົດສ້າງ project ໃໝ່
-  const newBtn = pg.locator(
-    'button.new-project-button, button:has-text("โปรเจ็กต์ใหม่"), button:has-text("ໂປຣເຈັກໃໝ່"), button:has-text("New project"), ' +
-    'button[aria-label*="โปรเจ็กต์ใหม่"], button[aria-label*="ໂປຣເຈັກໃໝ່"], button[aria-label*="New project"]'
-  ).first();
-  // Flow home is an SPA and often paints its promotional banner before the
-  // project action is usable.  Waiting for an enabled button avoids treating a
-  // split/partially rendered home page as a failed automation run.
-  let newButtonReady = false;
-  for (let i = 0; i < 35; i++) {
-    const visible = await newBtn.isVisible({ timeout: 900 }).catch(() => false);
-    const enabled = visible && await newBtn.isEnabled().catch(() => false);
-    if (enabled) { newButtonReady = true; break; }
-    await sleep(1000);
+  const projectsTabs = pg.locator('[id$="-tab-projects"]:visible');
+  const scoped = pg.locator('[id$="-panel-projects"] button:visible').filter({ hasText: /โปรเจ[็๊]?กต์ใหม่|ໂປຣເຈັກໃໝ່|new project/i });
+  const legacy = pg.locator('button.new-project-button:visible, button:has-text("โปรเจ็กต์ใหม่"):visible, button:has-text("New project"):visible');
+  let newBtn = null, newButtonReady = false;
+  for (let i = 0; i < 28; i++) {
+    const n = await projectsTabs.count().catch(() => 0);
+    if (n === 1) {
+      const t = projectsTabs.first();
+      if (await t.getAttribute('aria-selected').catch(() => null) !== 'true') {
+        await t.evaluate(el => { if (el.getAttribute('aria-disabled') !== 'true' && !el.disabled) el.click(); }).catch(() => {});
+        await sleep(500);
+      }
+      if (await t.getAttribute('aria-selected').catch(() => null) !== 'true') { await sleep(600); continue; }
+    } else if (n > 1) { await sleep(600); continue; }
+    const candidates = n === 1 && (await scoped.count().catch(() => 0)) > 0 ? scoped : legacy;
+    if (await candidates.count().catch(() => 0) === 1) {
+      const candidate = candidates.first();
+      if (await candidate.isEnabled().catch(() => false)) { newBtn = candidate; newButtonReady = true; break; }
+    }
+    await sleep(850);
   }
+  if (newButtonReady) log('Flow: verified a unique New Project control');
+  else log('Flow home diagnostics: ' + JSON.stringify(await pg.evaluate(() => ({path:location.pathname,tabs:[...document.querySelectorAll('[role=tab]')].slice(0,6).map(e=>[e.id,e.textContent.trim().slice(0,55),e.getAttribute('aria-selected')]),projectButtons:[...document.querySelectorAll('button')].filter(e=>/โปรเจ[็๊]?กต์ใหม่|new project/i.test((e.innerText||'')+' '+(e.getAttribute('aria-label')||''))).slice(0,6).map(e=>[(e.innerText||'').slice(0,55),!!e.getClientRects().length,e.disabled])})).catch(()=>({unreadable:true}))));
   if (!newButtonReady) {
     log('ສ້າງ project ໃໝ່ບໍ່ສຳເລັດ — ບໍ່ພົບປຸ່ມສ້າງ project ໃນໜ້າ home');
     sendEv('NEW_PROJECT', { ok: false, reason: 'new-project button was not visible and enabled' });
@@ -541,7 +550,10 @@ async function cmdNewProject() {
   // 4) ຢືນຢັນ project ພ້ອມໃຊ້ (ມີຊ່ອງພິມ prompt) ກ່ອນລາຍງານສຳເລັດ
   const promptBox = pg.locator(sel.promptBox).first();
   const ready = await promptBox.waitFor({ state: 'visible', timeout: 30000 }).then(() => true).catch(() => false);
-  if (!ready) log('ເຕືອນ: ສ້າງ project ໃໝ່ແລ້ວ ແຕ່ຍັງບໍ່ເຫັນຊ່ອງພິມ — ອາດຕ້ອງລໍ Flow ໂຫຼດ');
+  if (!ready || (await settledSnapshot(pg, 4)).length || (await videoTitles(pg)).length) {
+    sendEv('NEW_PROJECT', { ok: false, reason: 'new project is not ready or contains old media' });
+    await b.close(); process.exit(7);
+  }
   log('ປິດ project ເກົ່າ ແລະ ສ້າງ project ໃໝ່ແລ້ວ: ' + flowProjectBase(newUrl));
   sendEv('NEW_PROJECT', { ok: true, url: newUrl });
   await b.close();
@@ -1259,7 +1271,142 @@ async function pickFrame(pg, slot, filePath) {
   return true;
 }
 
+// Flow's redesigned composer keeps direct media commands separate from Agent
+// settings. Detect the composer, not the account or the project name.
+function directFlowControls(pg, kind) {
+  return {
+    agent: pg.getByRole('button', { name: /^Agent settings(?:,.*)?$/i }).filter({ visible: true }),
+    editor: pg.getByRole('textbox', { name: kind === 'video'
+      ? /^(?:Describe (?:your |the )?video|อธิบายวิดีโอ)$/i
+      : /^(?:Describe (?:your |the )?image|อธิบายรูปภาพ)$/i }).filter({ visible: true }),
+    remove: pg.getByRole('button', { name: /^(?:Remove command|นำคำสั่งออก)$/i }).filter({ visible: true }),
+    trigger: pg.getByRole('button', { name: /^(?:Settings trigger|ทริกเกอร์การตั้งค่า)$/i }).filter({ visible: true }),
+  };
+}
+
+async function setDirectFlowSettings(pg, kind, frameMode) {
+  const controls = directFlowControls(pg, kind);
+  const { agent, editor, remove, trigger } = controls;
+  const panelModel = pg.getByRole('button', { name: /^(?:Select model family|Choose model family|Select model product family|เลือกกลุ่มผลิตภัณฑ์โมเดล)$/i }).filter({ visible: true });
+  if (!await agent.count() && !await remove.count()) return null; // old layout
+  let opened = false;
+  try {
+    const project = flowProjectBase(pg.url());
+    if (!project) return false;
+    // The expanded chat doesn't expose the project asset grid used by the
+    // existing queue/recovery code. Use the real All media link, same project.
+    if (pg.url().split(/[?#]/)[0].replace(/\/$/, '') !== project) {
+      const media = pg.getByRole('link', { name: /^(?:All media|สื่อทั้งหมด)$/i }).filter({ visible: true });
+      const href = await media.getAttribute('href', { timeout: 1600 });
+      if (!href || new URL(href, pg.url()).href.replace(/\/$/, '') !== project) return false;
+      await media.click({ timeout: 2200 });
+      await pg.waitForURL(u => u.href.split(/[?#]/)[0].replace(/\/$/, '') === project, { timeout: 6000 });
+    }
+    const command = frameMode && kind === 'video' ? '/animate' : (kind === 'video' ? '/video' : '/image');
+    // Re-select /animate or /video explicitly if entering a dedicated frame
+    // run. For the normal image/video case the named direct editor certifies
+    // media kind, but remove any previous command before re-selecting.
+    if (await remove.count() === 1) {
+      const draft = pg.getByRole('textbox', { name: /^(?:Describe (?:your |the )?(?:video|image)|อธิบาย(?:วิดีโอ|รูปภาพ))$/i }).filter({ visible: true });
+      if (await draft.count() !== 1 || !await draft.evaluate(el => !(el.value ?? el.textContent ?? '').trim(), null, { timeout: 1500 })) return false;
+      await remove.click({ timeout: 2200 });
+    }
+    if (await agent.count() !== 1) return false;
+    const box = pg.getByRole('textbox', { name: /(?:Describe (?:your |the )?goal|อธิบายเป้าหมาย)/i }).filter({ visible: true });
+    const clean = await box.evaluate(el => !(el.value ?? el.textContent ?? '').trim(), null, { timeout: 2000 });
+    if (!clean) return false; // never overwrite a user's draft
+    await box.press('/', { timeout: 2000 });
+    const menu = pg.getByRole('listbox', { name: /^(?:Commands|คำสั่ง)$/i }).filter({ visible: true });
+    const escaped = command.slice(1);
+    const option = menu.getByRole('option', { name: new RegExp('^/' + escaped + '(?:\\s|$)', 'i') });
+    const label = menu.getByText(command, { exact: true });
+    await menu.waitFor({ state: 'visible', timeout: 2500 });
+    if (await option.count() === 1) await option.click({ timeout: 2200 });
+    else if (await label.count() === 1) await label.click({ timeout: 2200 });
+    else return false;
+    await trigger.waitFor({ state: 'visible', timeout: 3500 });
+    if (await remove.count() !== 1 || (!frameMode && await editor.count() !== 1) || flowProjectBase(pg.url()) !== project) return false;
+    await trigger.click({ timeout: 2500 });
+    opened = true;
+    await panelModel.waitFor({ state: 'visible', timeout: 3500 });
+    const text = el => el.innerText({ timeout: 1500 }).then(s => s.replace(/\s+/g, ' ').trim(), () => '');
+    const pick = async (role, name) => {
+      const item = pg.getByRole(role, { name }).filter({ visible: true });
+      if (await item.count() !== 1) return false;
+      const checked = async () => (await item.getAttribute('aria-checked', { timeout: 1000 })) === 'true'
+        || await item.isChecked({ timeout: 1000 }).catch(() => false);
+      if (!await checked()) await item.click({ timeout: 2500 });
+      for (let i = 0; i < 7; i++) {
+        if (await checked()) return true;
+        await sleep(120);
+      }
+      return false;
+    };
+    const menuPick = async (button, name) => {
+      await button.click({ timeout: 2500 });
+      const choice = pg.getByRole('menuitemradio', { name })
+        .or(pg.getByRole('menuitem', { name }))
+        .or(pg.getByRole('option', { name }))
+        .or(pg.getByRole('radio', { name }))
+        .or(pg.getByRole('button', { name })).filter({ visible: true });
+      await choice.waitFor({ state: 'visible', timeout: 2300 });
+      if (await choice.count() !== 1) return false;
+      await choice.click({ timeout: 2500 });
+      return true;
+    };
+    const model = kind === 'video' ? /(?:\bOmni\s*1\.2\s*Flash\b|\bOmni\s*Flash\s*1\.2\b)/i : /\bNano Banana 3\b(?!\.)/i;
+    if (!model.test(await text(panelModel) + ' ' + await text(trigger))) {
+      if (!await menuPick(panelModel, model)) return false;
+      await panelModel.waitFor({ state: 'visible', timeout: 3000 });
+    }
+    if (!model.test(await text(panelModel) + ' ' + await text(trigger))) return false;
+
+    const aspect = pg.getByRole('button', { name: /^(?:Aspect ratio|สัดส่วนภาพ)\s*:/i }).filter({ visible: true });
+    if (await aspect.count() === 1) {
+      const aspectName = () => aspect.getAttribute('aria-label', { timeout: 1200 }).catch(() => '');
+      if (!/9:16/.test((await aspectName()) || await text(aspect))
+          && (!await menuPick(aspect, /(?:^|\s)9:16(?:\s|$)/) || !/9:16/.test((await aspectName()) || await text(aspect)))) return false;
+    } else if (!await pick('radio', /(?:^|\s)9:16(?:\s|$)/)) return false;
+
+    if (!await pick('radio', /^x1$/i)) return false;
+    if (kind === 'video') {
+      if (!await pick('radio', /^720p(?:\s|$)/i)) return false;
+      const duration = pg.getByRole('slider', { name: /^(?:Duration|Length|ความยาว|ระยะเวลา)$/i }).filter({ visible: true });
+      const label = pg.getByText(/^(?:Duration|Length|ความยาว|ระยะเวลา)\s*\d+\s*(?:seconds?|s|วินาที)$/i).filter({ visible: true });
+      const seconds = async () => Number((await text(label)).match(/\d+/)?.[0] || NaN);
+      if (await duration.count() !== 1 || await label.count() !== 1) return false;
+      for (let i = 0; i < 15; i++) {
+        const n = await seconds();
+        if (!Number.isFinite(n)) return false;
+        if (n === 10) break;
+        await duration.press(n < 10 ? 'ArrowRight' : 'ArrowLeft', { timeout: 1200 });
+        await sleep(110);
+      }
+      if (await seconds() !== 10) return false;
+    } else {
+      if (!await pick('radio', /^1k$/i) || !await pick('radio', /^(?:High|สูง)$/i)) return false;
+    }
+    log('Flow direct ' + kind + ': verified ' + (kind === 'video'
+      ? 'Omni 1.2 Flash, 9:16, 720p, 10s, x1' : 'Nano Banana 3, 9:16, 1K, High, x1'));
+    return true;
+  } catch (e) {
+    log('NOT VERIFIED: Flow direct settings: ' + String(e?.message || e).split('\n')[0]);
+    return false;
+  } finally {
+    if (opened) await pg.keyboard.press('Escape').catch(() => {});
+  }
+}
+
+
+async function flowDirectReady(pg, kind) {
+  const { agent, editor, remove } = directFlowControls(pg, kind);
+  if (await agent.count()) return false;
+  return !await remove.count() || await editor.count() === 1;
+}
+
 async function setFlowSettings(pg, kind, frameMode = false) {
+  const direct = await setDirectFlowSettings(pg, kind, frameMode);
+  if (direct !== null) return direct;
   // ແຜງຕັ້ງຄ່າ: ທຸກຕົວເລືອກເປັນ button[role=radio] ທີ່ມີ text (ກວດກັບ Flow ຈິງແລ້ວ)
   const pick = async (selector, label) => {
     const el = pg.locator(selector).first();
@@ -1381,7 +1528,7 @@ async function cmdFlow() {
   const text = fs.readFileSync(promptFile, 'utf8');
   const b = await connect();
   const pg = await findFlowPage(b, slot, lockUrl);
-  if (lockUrl && !pg.url().startsWith(lockUrl.split('?')[0])) {
+  if (lockUrl && flowProjectBase(pg.url()) !== flowProjectBase(lockUrl)) {
     log('ແທັບຍ້າຍໄປ project ອື່ນ — ພາກັບຄືນ');
     await pg.goto(lockUrl, { waitUntil: 'domcontentloaded' }).catch(() => {});
     await pg.locator(sel.promptBox).first().waitFor({ state: 'visible', timeout: 45000 }).catch(() => {});
@@ -1424,6 +1571,11 @@ async function cmdFlow() {
   await sleep(200);
   await pg.keyboard.insertText(text);
   await sleep(500);
+  if ((lockUrl && flowProjectBase(pg.url()) !== flowProjectBase(lockUrl)) || !await flowDirectReady(pg, kind)) {
+    sendEv('NOT_VERIFIED', { kind, reason: 'Flow project or direct mode changed; prompt was not submitted' });
+    await b.close(); process.exit(7);
+  }
+
   await pg.locator(sel.generateButton).first().click({ timeout: 15000 });
   log(`ສົ່ງ prompt ${kind} ເຂົ້າ Flow ແລ້ວ ລໍຖ້າຜົນ...`);
 
@@ -1634,7 +1786,64 @@ async function cmdRecoverFirstSheet() {
 // ທາງທີ່ Flow ໃຫ້: ເປີດຄລິບ 1 → ປຸ່ມ + ທ້າຍ timeline → "เพิ่มคลิป" → ຄົ້ນຊື່ → ເລືອກ → "เพิ่มสื่อ" → ດາວໂຫຼດฉาก
 // ສ່ວນດາວໂຫຼດ scene — ໃຊ້ຮ່ວມກັນລະຫວ່າງ 'combine-scene' (ຕໍ່ເອງແລ້ວໂຫຼດ)
 // ແລະ 'download-scene' (ຜູ້ໃຊ້ລຽງເອງໃນ Flow ແລ້ວໃຫ້ບັອດໂຫຼດໃຫ້)
-async function exportSceneToFile(b, pg, requestedOut, titlesLen) {
+// Kept in the worker so signed updates work with existing platform.js.
+function safeDownloadBaseName(value) {
+  const text = String(value || '').normalize('NFC').trim()
+    .replace(/[\u0000-\u001f\u007f<>:"/\\|?*]/g, ' ')
+    .replace(/\s+/g, ' ').replace(/[. ]+$/g, '');
+  return Array.from(text).slice(0, 80).join('').replace(/[. ]+$/g, '') || 'Video';
+}
+
+// Reserve the next <name><number>.mp4 atomically. The reservation lives beside
+// the final MP4 so both JOD-FLOW instances coordinate through shared Downloads.
+function reserveNextNamedDownload(baseName, dir = downloadsDir()) {
+  fs.mkdirSync(dir, { recursive: true });
+  const stem = safeDownloadBaseName(baseName);
+  const escape = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const matcher = new RegExp(`^${escape(stem)}\\s*(\\d+)\\.mp4(?:\\.jod-flow-reserve)?$`, 'i');
+  for (let attempt = 0; attempt < 1000; attempt++) {
+    let highest = 0;
+    for (const rawName of fs.readdirSync(dir)) {
+      const name = rawName.normalize('NFC');
+      const match = name.match(matcher);
+      if (!match) continue;
+      const number = Number(match[1]);
+      if (!Number.isSafeInteger(number)) continue;
+      if (/\.jod-flow-reserve$/i.test(name)) {
+        const reservePath = path.join(dir, rawName);
+        try {
+          if (Date.now() - fs.statSync(reservePath).mtimeMs > 60 * 60 * 1000) {
+            fs.unlinkSync(reservePath);
+            continue;
+          }
+        } catch { continue; }
+      }
+      highest = Math.max(highest, number);
+    }
+    const number = highest + 1;
+    const filePath = path.join(dir, `${stem}${number}.mp4`);
+    const reservationPath = `${filePath}.jod-flow-reserve`;
+    let fd;
+    try {
+      fd = fs.openSync(reservationPath, 'wx');
+      fs.writeFileSync(fd, `${process.pid}\n${Date.now()}\n`);
+      fs.closeSync(fd);
+      return {
+        number, baseName: stem, filePath,
+        release() { try { fs.unlinkSync(reservationPath); } catch (e) { if (e.code !== 'ENOENT') throw e; } },
+      };
+    } catch (e) {
+      if (fd !== undefined) try { fs.closeSync(fd); } catch { /* already closed */ }
+      if (e.code !== 'EEXIST') {
+        try { fs.unlinkSync(reservationPath); } catch { /* no reservation to clean */ }
+        throw e;
+      }
+    }
+  }
+  throw new Error('Could not reserve a unique named video filename in Downloads');
+}
+
+async function exportSceneToFile(b, pg, requestedOut, titlesLen, productName) {
   const dlBtn = pg.locator(sel.sceneDownload).first();
   if (!(await dlBtn.isVisible({ timeout: 10000 }).catch(() => false))) {
     log('ບໍ່ພົບປຸ່ມດາວໂຫຼດ');
@@ -1752,7 +1961,7 @@ async function exportSceneToFile(b, pg, requestedOut, titlesLen) {
   let reservation = null;
   try {
     for (let attempt = 0; attempt < 100; attempt++) {
-      reservation = reserveNextAiDownload(userDownloads);
+      reservation = reserveNextNamedDownload(productName, userDownloads);
       try {
         if (!samePath(requestedOut, got)) copyWithRetry(got, requestedOut);
         copyWithRetry(got, reservation.filePath, true);
@@ -1764,7 +1973,7 @@ async function exportSceneToFile(b, pg, requestedOut, titlesLen) {
         if (e.code !== 'EEXIST') throw e;
       }
     }
-    if (!deliveredFile) throw new Error('ຈອງຊື່ AI ສຳລັບໄຟລ໌ຜົນລັບບໍ່ສຳເລັດ');
+    if (!deliveredFile) throw new Error('ຈອງຊື່ສິນຄ້າສຳລັບ MP4 ບໍ່ສຳເລັດ');
     const delivered = fs.statSync(deliveredFile);
     const fd = fs.openSync(deliveredFile, 'r');
     const header = Buffer.alloc(8);
@@ -1807,7 +2016,14 @@ async function cmdDownloadScene() {
   if (!made) { log('ບໍ່ພົບຄລິບໃນ scene ນີ້'); sendEv('COMBINE_MANUAL', { reason: 'scene has no clips', url: pg.url() }); await b.close(); process.exit(5); }
   log(`ດາວໂຫຼດ scene ທີ່ມີຢູ່ (${made} ຄລິບ ຕາມລຳດັບທີ່ຜູ້ໃຊ້ລຽງ — ບັອດບໍ່ແຕະ)`);
 
-  const saved = await exportSceneToFile(b, pg, requestedOut, made);
+  let productName = process.argv[5] || '';
+  if (!productName) {
+    try {
+      const savedJob = JSON.parse(fs.readFileSync(path.join(DATA, 'job.json'), 'utf8'));
+      if (flowProjectBase(pg.url()) === flowProjectBase(savedJob.projectUrl)) productName = savedJob.product?.name || '';
+    } catch { /* leave unnamed manual exports generic */ }
+  }
+  const saved = await exportSceneToFile(b, pg, requestedOut, made, productName);
   if (saved === null) return;
   sendEv('COMBINE_DONE', { clips: made, file: saved, url: pg.url() });
   await b.close();
@@ -2308,7 +2524,7 @@ async function cmdCombineScene() {
     sendEv('COMBINE_ORDER_UNVERIFIED', { url: pg.url() });
   }
 
-  const saved = await exportSceneToFile(b, pg, requestedOut, titles.length);
+  const saved = await exportSceneToFile(b, pg, requestedOut, titles.length, process.argv[6]);
   if (saved === null) return;
   sendEv('COMBINE_DONE', { clips: titles.length, file: saved, url: pg.url() });
   await b.close();
@@ -2412,7 +2628,7 @@ async function cmdFlowBatch() {
       const man = JSON.parse(fs.readFileSync(path.join(DATA, 'storyboard-assets.json'), 'utf8'));
       // ບັນຊີແຜ່ນຕ້ອງເປັນຂອງໂປຣເຈັກນີ້ ບໍ່ດັ່ງນັ້ນເປັນຊື່ເກົ່າຂອງສິນຄ້າອື່ນ
       const sameProject = !lockUrl || !man.projectUrl
-        || man.projectUrl.split('?')[0] === lockUrl.split('?')[0];
+        || flowProjectBase(man.projectUrl) === flowProjectBase(lockUrl);
       if (!sameProject) {
         log('ບັນຊີແຜ່ນ storyboard ເປັນຂອງໂປຣເຈັກອື່ນ — ບໍ່ໃຊ້ ຈະອັບໄຟລ໌ຄືເກົ່າ');
       } else {
@@ -2451,6 +2667,11 @@ async function cmdFlowBatch() {
 
     await pg.locator(sel.clearPrompt).first().click({ timeout: 5000 }).catch(() => {});
     await sleep(400);
+    // The redesigned composer can reset its command pill between items.
+    if (!await flowDirectReady(pg, kind) && !await setFlowSettings(pg, kind)) {
+      sendEv('NOT_VERIFIED', { kind, n, reason: 'Flow direct mode could not be restored before preparing the prompt' });
+      await b.close(); process.exit(7);
+    }
     // ວິດີໂອໃຊ້ storyboard sheet + product reference ຄື workflow ເດີມ.
     const sourcePath = sourceFiles[i] || '';
     if (kind === 'video') {
@@ -2494,6 +2715,11 @@ async function cmdFlowBatch() {
     await pg.keyboard.press('Backspace');
     await sleep(200);
     await pg.keyboard.insertText(text);
+    if ((lockUrl && flowProjectBase(pg.url()) !== flowProjectBase(lockUrl)) || !await flowDirectReady(pg, kind)) {
+    sendEv('NOT_VERIFIED', { kind, n, reason: 'Flow project or direct mode changed; prompt was not submitted' });
+    await b.close(); process.exit(7);
+  }
+
     await sleep(500);
     if (kind === 'video') {
       try {
@@ -2715,7 +2941,7 @@ async function cmdPullSheets() {
   const pg = (listFlowPages(b) || [])[0];
   if (!pg) { log('ບໍ່ພົບແທັບ Flow'); sendEv('SHEETS_PULLED', { files: [] }); await b.close(); process.exit(2); }
   await pg.bringToFront().catch(() => {});
-  if (lockUrl && !pg.url().startsWith(lockUrl.split('?')[0])) {
+  if (lockUrl && flowProjectBase(pg.url()) !== flowProjectBase(lockUrl)) {
     log('ແທັບຢູ່ project ອື່ນ — ພາກັບ');
     await pg.goto(lockUrl, { waitUntil: 'domcontentloaded' }).catch(() => {});
   } else {
