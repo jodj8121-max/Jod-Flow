@@ -1,15 +1,15 @@
 {
-  "rev": 9,
-  "notes": "JOD-FLOW original: dedicated signed update channel",
-  "at": "2026-12-14T04:00:08.686Z",
+  "rev": 10,
+  "notes": "Flow Projects tab compatibility and product-numbered MP4 downloads",
+  "at": "2026-12-15T08:53:59.148Z",
   "files": {
     "server.js": {
       "sha256": "2142b682108c16651114247df086dd70a657278e73bebef0ff4ba8d652cd3c82",
       "bytes": 130980
     },
     "worker.js": {
-      "sha256": "46a535968a394a906243a6777b705cca1d0c896bc6f07b1ae5fa7aa010c2a9b9",
-      "bytes": 192541
+      "sha256": "cfe688befe4100320d33662c5a9ad4739ad8f727ab15f812359ba06cb7468607",
+      "bytes": 196414
     },
     "skill.js": {
       "sha256": "8d331ac03b4190cf191886366a9e570e4876272622a698e38d5dbb36e18ac194",
