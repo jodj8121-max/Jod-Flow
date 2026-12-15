@@ -1271,7 +1271,142 @@ async function pickFrame(pg, slot, filePath) {
   return true;
 }
 
+// Flow's redesigned composer keeps direct media commands separate from Agent
+// settings. Detect the composer, not the account or the project name.
+function directFlowControls(pg, kind) {
+  return {
+    agent: pg.getByRole('button', { name: /^Agent settings(?:,.*)?$/i }).filter({ visible: true }),
+    editor: pg.getByRole('textbox', { name: kind === 'video'
+      ? /^(?:Describe (?:your |the )?video|อธิบายวิดีโอ)$/i
+      : /^(?:Describe (?:your |the )?image|อธิบายรูปภาพ)$/i }).filter({ visible: true }),
+    remove: pg.getByRole('button', { name: /^(?:Remove command|นำคำสั่งออก)$/i }).filter({ visible: true }),
+    trigger: pg.getByRole('button', { name: /^(?:Settings trigger|ทริกเกอร์การตั้งค่า)$/i }).filter({ visible: true }),
+  };
+}
+
+async function setDirectFlowSettings(pg, kind, frameMode) {
+  const controls = directFlowControls(pg, kind);
+  const { agent, editor, remove, trigger } = controls;
+  const panelModel = pg.getByRole('button', { name: /^(?:Select model family|Choose model family|Select model product family|เลือกกลุ่มผลิตภัณฑ์โมเดล)$/i }).filter({ visible: true });
+  if (!await agent.count() && !await remove.count()) return null; // old layout
+  let opened = false;
+  try {
+    const project = flowProjectBase(pg.url());
+    if (!project) return false;
+    // The expanded chat doesn't expose the project asset grid used by the
+    // existing queue/recovery code. Use the real All media link, same project.
+    if (pg.url().split(/[?#]/)[0].replace(/\/$/, '') !== project) {
+      const media = pg.getByRole('link', { name: /^(?:All media|สื่อทั้งหมด)$/i }).filter({ visible: true });
+      const href = await media.getAttribute('href', { timeout: 1600 });
+      if (!href || new URL(href, pg.url()).href.replace(/\/$/, '') !== project) return false;
+      await media.click({ timeout: 2200 });
+      await pg.waitForURL(u => u.href.split(/[?#]/)[0].replace(/\/$/, '') === project, { timeout: 6000 });
+    }
+    const command = frameMode && kind === 'video' ? '/animate' : (kind === 'video' ? '/video' : '/image');
+    // Re-select /animate or /video explicitly if entering a dedicated frame
+    // run. For the normal image/video case the named direct editor certifies
+    // media kind, but remove any previous command before re-selecting.
+    if (await remove.count() === 1) {
+      const draft = pg.getByRole('textbox', { name: /^(?:Describe (?:your |the )?(?:video|image)|อธิบาย(?:วิดีโอ|รูปภาพ))$/i }).filter({ visible: true });
+      if (await draft.count() !== 1 || !await draft.evaluate(el => !(el.value ?? el.textContent ?? '').trim(), null, { timeout: 1500 })) return false;
+      await remove.click({ timeout: 2200 });
+    }
+    if (await agent.count() !== 1) return false;
+    const box = pg.getByRole('textbox', { name: /(?:Describe (?:your |the )?goal|อธิบายเป้าหมาย)/i }).filter({ visible: true });
+    const clean = await box.evaluate(el => !(el.value ?? el.textContent ?? '').trim(), null, { timeout: 2000 });
+    if (!clean) return false; // never overwrite a user's draft
+    await box.press('/', { timeout: 2000 });
+    const menu = pg.getByRole('listbox', { name: /^(?:Commands|คำสั่ง)$/i }).filter({ visible: true });
+    const escaped = command.slice(1);
+    const option = menu.getByRole('option', { name: new RegExp('^/' + escaped + '(?:\\s|$)', 'i') });
+    const label = menu.getByText(command, { exact: true });
+    await menu.waitFor({ state: 'visible', timeout: 2500 });
+    if (await option.count() === 1) await option.click({ timeout: 2200 });
+    else if (await label.count() === 1) await label.click({ timeout: 2200 });
+    else return false;
+    await trigger.waitFor({ state: 'visible', timeout: 3500 });
+    if (await remove.count() !== 1 || (!frameMode && await editor.count() !== 1) || flowProjectBase(pg.url()) !== project) return false;
+    await trigger.click({ timeout: 2500 });
+    opened = true;
+    await panelModel.waitFor({ state: 'visible', timeout: 3500 });
+    const text = el => el.innerText({ timeout: 1500 }).then(s => s.replace(/\s+/g, ' ').trim(), () => '');
+    const pick = async (role, name) => {
+      const item = pg.getByRole(role, { name }).filter({ visible: true });
+      if (await item.count() !== 1) return false;
+      const checked = async () => (await item.getAttribute('aria-checked', { timeout: 1000 })) === 'true'
+        || await item.isChecked({ timeout: 1000 }).catch(() => false);
+      if (!await checked()) await item.click({ timeout: 2500 });
+      for (let i = 0; i < 7; i++) {
+        if (await checked()) return true;
+        await sleep(120);
+      }
+      return false;
+    };
+    const menuPick = async (button, name) => {
+      await button.click({ timeout: 2500 });
+      const choice = pg.getByRole('menuitemradio', { name })
+        .or(pg.getByRole('menuitem', { name }))
+        .or(pg.getByRole('option', { name }))
+        .or(pg.getByRole('radio', { name }))
+        .or(pg.getByRole('button', { name })).filter({ visible: true });
+      await choice.waitFor({ state: 'visible', timeout: 2300 });
+      if (await choice.count() !== 1) return false;
+      await choice.click({ timeout: 2500 });
+      return true;
+    };
+    const model = kind === 'video' ? /(?:\bOmni\s*1\.2\s*Flash\b|\bOmni\s*Flash\s*1\.2\b)/i : /\bNano Banana 3\b(?!\.)/i;
+    if (!model.test(await text(panelModel) + ' ' + await text(trigger))) {
+      if (!await menuPick(panelModel, model)) return false;
+      await panelModel.waitFor({ state: 'visible', timeout: 3000 });
+    }
+    if (!model.test(await text(panelModel) + ' ' + await text(trigger))) return false;
+
+    const aspect = pg.getByRole('button', { name: /^(?:Aspect ratio|สัดส่วนภาพ)\s*:/i }).filter({ visible: true });
+    if (await aspect.count() === 1) {
+      const aspectName = () => aspect.getAttribute('aria-label', { timeout: 1200 }).catch(() => '');
+      if (!/9:16/.test((await aspectName()) || await text(aspect))
+          && (!await menuPick(aspect, /(?:^|\s)9:16(?:\s|$)/) || !/9:16/.test((await aspectName()) || await text(aspect)))) return false;
+    } else if (!await pick('radio', /(?:^|\s)9:16(?:\s|$)/)) return false;
+
+    if (!await pick('radio', /^x1$/i)) return false;
+    if (kind === 'video') {
+      if (!await pick('radio', /^720p(?:\s|$)/i)) return false;
+      const duration = pg.getByRole('slider', { name: /^(?:Duration|Length|ความยาว|ระยะเวลา)$/i }).filter({ visible: true });
+      const label = pg.getByText(/^(?:Duration|Length|ความยาว|ระยะเวลา)\s*\d+\s*(?:seconds?|s|วินาที)$/i).filter({ visible: true });
+      const seconds = async () => Number((await text(label)).match(/\d+/)?.[0] || NaN);
+      if (await duration.count() !== 1 || await label.count() !== 1) return false;
+      for (let i = 0; i < 15; i++) {
+        const n = await seconds();
+        if (!Number.isFinite(n)) return false;
+        if (n === 10) break;
+        await duration.press(n < 10 ? 'ArrowRight' : 'ArrowLeft', { timeout: 1200 });
+        await sleep(110);
+      }
+      if (await seconds() !== 10) return false;
+    } else {
+      if (!await pick('radio', /^1k$/i) || !await pick('radio', /^(?:High|สูง)$/i)) return false;
+    }
+    log('Flow direct ' + kind + ': verified ' + (kind === 'video'
+      ? 'Omni 1.2 Flash, 9:16, 720p, 10s, x1' : 'Nano Banana 3, 9:16, 1K, High, x1'));
+    return true;
+  } catch (e) {
+    log('NOT VERIFIED: Flow direct settings: ' + String(e?.message || e).split('\n')[0]);
+    return false;
+  } finally {
+    if (opened) await pg.keyboard.press('Escape').catch(() => {});
+  }
+}
+
+
+async function flowDirectReady(pg, kind) {
+  const { agent, editor, remove } = directFlowControls(pg, kind);
+  if (await agent.count()) return false;
+  return !await remove.count() || await editor.count() === 1;
+}
+
 async function setFlowSettings(pg, kind, frameMode = false) {
+  const direct = await setDirectFlowSettings(pg, kind, frameMode);
+  if (direct !== null) return direct;
   // ແຜງຕັ້ງຄ່າ: ທຸກຕົວເລືອກເປັນ button[role=radio] ທີ່ມີ text (ກວດກັບ Flow ຈິງແລ້ວ)
   const pick = async (selector, label) => {
     const el = pg.locator(selector).first();
@@ -1393,7 +1528,7 @@ async function cmdFlow() {
   const text = fs.readFileSync(promptFile, 'utf8');
   const b = await connect();
   const pg = await findFlowPage(b, slot, lockUrl);
-  if (lockUrl && !pg.url().startsWith(lockUrl.split('?')[0])) {
+  if (lockUrl && flowProjectBase(pg.url()) !== flowProjectBase(lockUrl)) {
     log('ແທັບຍ້າຍໄປ project ອື່ນ — ພາກັບຄືນ');
     await pg.goto(lockUrl, { waitUntil: 'domcontentloaded' }).catch(() => {});
     await pg.locator(sel.promptBox).first().waitFor({ state: 'visible', timeout: 45000 }).catch(() => {});
@@ -1436,6 +1571,11 @@ async function cmdFlow() {
   await sleep(200);
   await pg.keyboard.insertText(text);
   await sleep(500);
+  if ((lockUrl && flowProjectBase(pg.url()) !== flowProjectBase(lockUrl)) || !await flowDirectReady(pg, kind)) {
+    sendEv('NOT_VERIFIED', { kind, reason: 'Flow project or direct mode changed; prompt was not submitted' });
+    await b.close(); process.exit(7);
+  }
+
   await pg.locator(sel.generateButton).first().click({ timeout: 15000 });
   log(`ສົ່ງ prompt ${kind} ເຂົ້າ Flow ແລ້ວ ລໍຖ້າຜົນ...`);
 
@@ -2488,7 +2628,7 @@ async function cmdFlowBatch() {
       const man = JSON.parse(fs.readFileSync(path.join(DATA, 'storyboard-assets.json'), 'utf8'));
       // ບັນຊີແຜ່ນຕ້ອງເປັນຂອງໂປຣເຈັກນີ້ ບໍ່ດັ່ງນັ້ນເປັນຊື່ເກົ່າຂອງສິນຄ້າອື່ນ
       const sameProject = !lockUrl || !man.projectUrl
-        || man.projectUrl.split('?')[0] === lockUrl.split('?')[0];
+        || flowProjectBase(man.projectUrl) === flowProjectBase(lockUrl);
       if (!sameProject) {
         log('ບັນຊີແຜ່ນ storyboard ເປັນຂອງໂປຣເຈັກອື່ນ — ບໍ່ໃຊ້ ຈະອັບໄຟລ໌ຄືເກົ່າ');
       } else {
@@ -2527,6 +2667,11 @@ async function cmdFlowBatch() {
 
     await pg.locator(sel.clearPrompt).first().click({ timeout: 5000 }).catch(() => {});
     await sleep(400);
+    // The redesigned composer can reset its command pill between items.
+    if (!await flowDirectReady(pg, kind) && !await setFlowSettings(pg, kind)) {
+      sendEv('NOT_VERIFIED', { kind, n, reason: 'Flow direct mode could not be restored before preparing the prompt' });
+      await b.close(); process.exit(7);
+    }
     // ວິດີໂອໃຊ້ storyboard sheet + product reference ຄື workflow ເດີມ.
     const sourcePath = sourceFiles[i] || '';
     if (kind === 'video') {
@@ -2570,6 +2715,11 @@ async function cmdFlowBatch() {
     await pg.keyboard.press('Backspace');
     await sleep(200);
     await pg.keyboard.insertText(text);
+    if ((lockUrl && flowProjectBase(pg.url()) !== flowProjectBase(lockUrl)) || !await flowDirectReady(pg, kind)) {
+    sendEv('NOT_VERIFIED', { kind, n, reason: 'Flow project or direct mode changed; prompt was not submitted' });
+    await b.close(); process.exit(7);
+  }
+
     await sleep(500);
     if (kind === 'video') {
       try {
@@ -2791,7 +2941,7 @@ async function cmdPullSheets() {
   const pg = (listFlowPages(b) || [])[0];
   if (!pg) { log('ບໍ່ພົບແທັບ Flow'); sendEv('SHEETS_PULLED', { files: [] }); await b.close(); process.exit(2); }
   await pg.bringToFront().catch(() => {});
-  if (lockUrl && !pg.url().startsWith(lockUrl.split('?')[0])) {
+  if (lockUrl && flowProjectBase(pg.url()) !== flowProjectBase(lockUrl)) {
     log('ແທັບຢູ່ project ອື່ນ — ພາກັບ');
     await pg.goto(lockUrl, { waitUntil: 'domcontentloaded' }).catch(() => {});
   } else {
