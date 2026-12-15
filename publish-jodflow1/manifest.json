@@ -1,15 +1,15 @@
 {
-  "rev": 10,
-  "notes": "Flow Projects tab compatibility and product-numbered MP4 downloads",
-  "at": "2026-12-15T08:53:59.148Z",
+  "rev": 11,
+  "notes": "Support both classic and direct-command Flow composers without changing generation presets",
+  "at": "2026-12-15T15:13:36.217Z",
   "files": {
     "server.js": {
       "sha256": "2142b682108c16651114247df086dd70a657278e73bebef0ff4ba8d652cd3c82",
       "bytes": 130980
     },
     "worker.js": {
-      "sha256": "cfe688befe4100320d33662c5a9ad4739ad8f727ab15f812359ba06cb7468607",
-      "bytes": 196414
+      "sha256": "e08907e83296a065d1c4225faf5b78ebc952def48c01a8bff2f9f77720b59b18",
+      "bytes": 205469
     },
     "skill.js": {
       "sha256": "8d331ac03b4190cf191886366a9e570e4876272622a698e38d5dbb36e18ac194",
